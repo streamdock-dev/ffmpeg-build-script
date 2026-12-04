@@ -4,7 +4,7 @@
 #
 #   - Its FFmpeg generation is set by the consuming binding, not by build-ffmpeg's own pin: the
 #     binding resolves exact SONAMEs and cannot bind to anything else. 7.1.x serves Sdcb.FFmpeg
-#     7.0.0 (libavutil.59, libavcodec.61, ...); 9.0.x serves FFmpeg.AutoGen 9.0.1 (libavutil.61,
+#     7.0.0 (libavutil.59, libavcodec.61, ...); 9.0.x and 9.1.x serve FFmpeg.AutoGen 9.0.1 (libavutil.61,
 #     libavcodec.63, ...). The "fetch and verify" step holds the SONAME table for each supported
 #     line, and every later check reads it from there.
 #   - It wants one third-party library and no more. The consumer needs decode plus the
@@ -33,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       ffmpeg_version:
-        description: FFmpeg release to build (7.1.x for Sdcb.FFmpeg 7.0.0, 9.0.x for FFmpeg.AutoGen 9.0.1)
+        description: FFmpeg release to build (7.1.x for Sdcb.FFmpeg 7.0.0, 9.0.x or 9.1.x for FFmpeg.AutoGen 9.0.1)
         required: true
         default: "9.0.2"
       sha256:
@@ -210,6 +210,9 @@ jobs:
           case "$ver" in
           7.1.*) majors="avutil=59 swresample=5 swscale=8 avcodec=61 avformat=61 avfilter=10 avdevice=61" ;;
           9.0.*) majors="avutil=61 swresample=7 swscale=10 avcodec=63 avformat=63 avfilter=12 avdevice=63" ;;
+          # 9.1 kept 9.0's majors, so FFmpeg.AutoGen 9.0.1 binds it unchanged. Its first release is
+          # plain "9.1" (no patch number), hence the bare pattern too.
+          9.1 | 9.1.*) majors="avutil=61 swresample=7 swscale=10 avcodec=63 avformat=63 avfilter=12 avdevice=63" ;;
           *)
               echo "::error::no SONAME table for $ver; add its row to this step"
               exit 1
@@ -511,7 +514,10 @@ jobs:
       - name: package the kit
         run: |
           ver='${{ inputs.ffmpeg_version }}'
-          name="ffmpeg-n$ver-macos-${{ matrix.arch }}-lgpl-shared-${ver%.*}"
+          # The major.minor series, as BtbN names it: 9.0.2 -> 9.0, and 9.1 -> 9.1 (not ${ver%.*}, which
+          # would make that 9).
+          series=$(echo "$ver" | cut -d. -f1,2)
+          name="ffmpeg-n$ver-macos-${{ matrix.arch }}-lgpl-shared-$series"
           mkdir -p "$name"
           # -a keeps the symlink farm: dyld resolves a dependency through whichever recorded name
           # it finds, and dereferencing triples the size for no gain.
