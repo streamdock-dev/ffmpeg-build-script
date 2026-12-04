@@ -60,6 +60,14 @@ on:
         description: sha256 of openssl-<version>.tar.gz (published beside it as a .sha256 on the GitHub release)
         required: true
         default: "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"
+      libvpx_version:
+        description: libvpx release linked statically into libavcodec, decoders only, for WebM alpha
+        required: true
+        default: "1.17.0"
+      libvpx_sha256:
+        description: sha256 of GitHub's archive of the v<version> tag (webmproject publishes no tarball of its own)
+        required: true
+        default: "1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a"
       srt_version:
         description: libsrt release linked statically into libavformat for srt://
         required: true
@@ -133,6 +141,37 @@ jobs:
           # absolute path into libavcodec; the verify step would catch it, this names it sooner.
           if ls dav1d-out/lib/libdav1d*.dylib >/dev/null 2>&1; then
               echo "::error::dav1d produced a dylib; it must be static only"
+              exit 1
+          fi
+
+      # Static and decoders only, like dav1d. FFmpeg's own vp8/vp9 decoders ignore a WebM's alpha
+      # track -- a Matroska BlockAdditional only libvpx's wrapper reads -- so without this a
+      # transparent WebM, the format most stinger packs export, plays opaque. StreamDock picks
+      # libvpx-vp9 by name only for a stream tagged alpha_mode=1. The target is spelled out
+      # because libvpx derives -mmacosx-version-min from it, and darwin20 is macOS 11.0, the
+      # floor the minos check holds every dylib to; left to detect the runner, it would stamp
+      # the runner's own, newer version into the objects.
+      - name: build libvpx (static, decoders only, for WebM alpha)
+        run: |
+          ver='${{ inputs.libvpx_version }}'
+          curl --fail -L --retry 6 --retry-all-errors --connect-timeout 30 \
+            "https://github.com/webmproject/libvpx/archive/refs/tags/v$ver.tar.gz" -o libvpx.tar.gz
+          echo '${{ inputs.libvpx_sha256 }}  libvpx.tar.gz' > libvpx.tar.gz.sha256
+          shasum -a 256 -c libvpx.tar.gz.sha256
+          mkdir -p libvpx-src
+          tar -xzf libvpx.tar.gz -C libvpx-src --strip-components=1
+          out="$PWD/libvpx-out"
+          cd libvpx-src
+          ./configure --target='${{ matrix.arch }}-darwin20-gcc' \
+            --prefix="$out" --libdir="$out/lib" \
+            --enable-pic --enable-static --disable-shared \
+            --disable-vp8-encoder --disable-vp9-encoder \
+            --disable-examples --disable-tools --disable-docs --disable-unit-tests
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+          cd ..
+          if ls libvpx-out/lib/libvpx*.dylib >/dev/null 2>&1; then
+              echo "::error::libvpx produced a dylib; it must be static only"
               exit 1
           fi
 
@@ -236,7 +275,7 @@ jobs:
       # loaded in strict dependency order. src/95-ffmpeg.sh carries the long version of this.
       - name: configure and build
         env:
-          PKG_CONFIG_PATH: ${{ github.workspace }}/dav1d-out/lib/pkgconfig:${{ github.workspace }}/openssl-out/lib/pkgconfig:${{ github.workspace }}/srt-out/lib/pkgconfig
+          PKG_CONFIG_PATH: ${{ github.workspace }}/dav1d-out/lib/pkgconfig:${{ github.workspace }}/openssl-out/lib/pkgconfig:${{ github.workspace }}/srt-out/lib/pkgconfig:${{ github.workspace }}/libvpx-out/lib/pkgconfig
         # --pkg-config-flags=--static: libsrt is a static archive, so its link needs what srt.pc
         # lists as private -- libc++, and OpenSSL's libcrypto through Requires.private. Without it
         # configure's own link test fails with "libsrt not found" despite srt.pc being valid.
@@ -250,6 +289,7 @@ jobs:
             --enable-videotoolbox --enable-audiotoolbox --enable-avfoundation \
             --enable-zlib --enable-bzlib \
             --enable-libdav1d \
+            --enable-libvpx \
             --enable-securetransport \
             --enable-libsrt \
             --pkg-config-flags=--static \
@@ -296,7 +336,7 @@ jobs:
           # by default (tls_verify=1).
           # libsrt is static too, with its OpenSSL inside it (see the libsrt step); openssl itself
           # is not in this list, because FFmpeg's own TLS is not OpenSSL here.
-          unexpected=$(printf '%s\n' "$externals" | grep -vE '^(avfoundation|zlib|bzlib|libdav1d|securetransport|libsrt)$' || true)
+          unexpected=$(printf '%s\n' "$externals" | grep -vE '^(avfoundation|zlib|bzlib|libdav1d|libvpx|securetransport|libsrt)$' || true)
           if [ -n "$unexpected" ]; then
               echo "::error::configure linked external libraries beyond the expected system set, so this kit would only load on a machine that has them:"
               printf '%s\n' "$unexpected"
@@ -304,6 +344,10 @@ jobs:
           fi
           printf '%s\n' "$externals" | grep -qx libdav1d || {
               echo "::error::libdav1d is not among the linked external libraries"
+              exit 1
+          }
+          printf '%s\n' "$externals" | grep -qx libvpx || {
+              echo "::error::libvpx is not among the linked external libraries, so a WebM's alpha will not decode"
               exit 1
           }
           printf '%s\n' "$externals" | grep -qx securetransport || {
@@ -473,6 +517,8 @@ jobs:
               if (!find) { fprintf(stderr, "dlsym avcodec_find_decoder_by_name failed\n"); return 2; }
               if (!find("libdav1d")) { fprintf(stderr, "libdav1d decoder not registered\n"); return 4; }
               printf("libdav1d registered\n");
+              if (!find("libvpx-vp9")) { fprintf(stderr, "libvpx-vp9 decoder not registered\n"); return 9; }
+              printf("libvpx-vp9 registered\n");
               // A real https fetch with FFmpeg's default verification on, against the system
               // keychain. Proves the TLS backend is inside libavformat and works, not just that
               // configure enabled it.
@@ -526,6 +572,7 @@ jobs:
           rm -rf "$name/lib/pkgconfig"
           cp src/COPYING.LGPLv2.1 "$name/"
           cp dav1d-src/COPYING "$name/COPYING.dav1d"
+          cp libvpx-src/LICENSE "$name/COPYING.libvpx"
           cp openssl-src/LICENSE.txt "$name/COPYING.openssl"
           cp srt-src/LICENSE "$name/COPYING.srt"
           tar -cJf "$name.tar.xz" "$name"

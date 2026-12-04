@@ -73,6 +73,14 @@ on:
         description: sha256 of openssl-<version>.tar.gz (published beside it as a .sha256 on the GitHub release)
         required: true
         default: "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"
+      libvpx_version:
+        description: libvpx release linked statically into libavcodec, decoders only, for WebM alpha
+        required: true
+        default: "1.17.0"
+      libvpx_sha256:
+        description: sha256 of GitHub's archive of the v<version> tag (webmproject publishes no tarball of its own)
+        required: true
+        default: "1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a"
       srt_version:
         description: libsrt release linked statically into libavformat for srt:// (its crypto is the OpenSSL above)
         required: true
@@ -234,6 +242,34 @@ jobs:
               exit 1
           fi
 
+      # Static, PIC and decoders only, for the same reason as dav1d. FFmpeg's own vp8/vp9 decoders
+      # ignore a WebM's alpha track -- a Matroska BlockAdditional only libvpx's wrapper reads -- so
+      # without this a transparent WebM, the format most stinger packs export, plays opaque.
+      # StreamDock picks libvpx-vp9 by name only for a stream tagged alpha_mode=1; everything else
+      # keeps FFmpeg's faster native decoder and its hwaccel.
+      - name: build libvpx (static, decoders only, for WebM alpha)
+        run: |
+          ver='${{ inputs.libvpx_version }}'
+          curl --fail -L --retry 6 --retry-all-errors --connect-timeout 30 \
+            "https://github.com/webmproject/libvpx/archive/refs/tags/v$ver.tar.gz" -o libvpx.tar.gz
+          echo '${{ inputs.libvpx_sha256 }}  libvpx.tar.gz' > libvpx.tar.gz.sha256
+          sha256sum -c libvpx.tar.gz.sha256
+          mkdir -p libvpx-src
+          tar -xzf libvpx.tar.gz -C libvpx-src --strip-components=1
+          out="$PWD/libvpx-out"
+          cd libvpx-src
+          ./configure --prefix="$out" --libdir="$out/lib" \
+            --enable-pic --enable-static --disable-shared \
+            --disable-vp8-encoder --disable-vp9-encoder \
+            --disable-examples --disable-tools --disable-docs --disable-unit-tests
+          make -j"$(nproc)"
+          make install
+          cd ..
+          if ls libvpx-out/lib/libvpx*.so* >/dev/null 2>&1; then
+              echo "::error::libvpx produced a shared object; it must be static only"
+              exit 1
+          fi
+
       # TLS, without which no https:// URL opens in-process: HLS playlists, and everything yt-dlp
       # resolves (YouTube, Twitch, Kick). --disable-autodetect switches FFmpeg's TLS backend off
       # along with everything else, and the kits before this one had none (found 2026-11-07).
@@ -327,11 +363,11 @@ jobs:
           # but not all dependencies are satisfied: ffnvcodec" -- a message that reads like a flag
           # problem rather than a path one. $PWD is the container's view and is what both
           # prefixes were installed under.
-          pcp="$PWD/dav1d-out/lib/pkgconfig:$PWD/nv-out/lib/pkgconfig:$PWD/openssl-out/lib/pkgconfig:$PWD/srt-out/lib/pkgconfig"
+          pcp="$PWD/dav1d-out/lib/pkgconfig:$PWD/nv-out/lib/pkgconfig:$PWD/openssl-out/lib/pkgconfig:$PWD/srt-out/lib/pkgconfig:$PWD/libvpx-out/lib/pkgconfig"
           echo "PKG_CONFIG_PATH=$pcp" >> "$GITHUB_ENV"
           # Asserted here, where the cause is still obvious, rather than left to configure.
-          PKG_CONFIG_PATH="$pcp" pkg-config --modversion ffnvcodec dav1d openssl srt || {
-              echo "::error::ffnvcodec, dav1d, openssl and/or srt are not visible to pkg-config under $PWD"
+          PKG_CONFIG_PATH="$pcp" pkg-config --modversion ffnvcodec dav1d openssl srt vpx || {
+              echo "::error::ffnvcodec, dav1d, openssl, srt and/or vpx are not visible to pkg-config under $PWD"
               exit 1
           }
 
@@ -380,10 +416,11 @@ jobs:
             --enable-ffnvcodec --enable-nvdec --enable-nvenc --enable-cuda --enable-cuvid \
             --enable-zlib --enable-bzlib \
             --enable-libdav1d \
+            --enable-libvpx \
             --enable-openssl \
             --enable-libsrt \
             --enable-libxcb --enable-libxcb-shm --enable-libxcb-xfixes --enable-libxcb-shape \
-            --extra-ldflags='-Wl,--exclude-libs,libssl.a:libcrypto.a:libsrt.a' \
+            --extra-ldflags='-Wl,--exclude-libs,libssl.a:libcrypto.a:libsrt.a:libvpx.a' \
             --pkg-config-flags=--static 2>&1 | tee configure.out
           # --exclude-libs: OpenSSL's and libsrt's symbols stay local to libavformat. Exported, they would be
           # bound through the global scope like any other, so a process that already has the
@@ -461,12 +498,16 @@ jobs:
           # there is no -liconv to leak and nothing to disable; libdav1d and the xcb group are the
           # non-system entries, and both are static (the previous step pruned xcb's .so files).
           externals=$(awk '/^External libraries:/ { grab = 1; next } /^External libraries providing/ { grab = 0 } grab && NF { for (i = 1; i <= NF; i++) print $i }' configure.out | sort -u)
-          unexpected=$(printf '%s\n' "$externals" | grep -vE '^(iconv|zlib|bzlib|libdav1d|openssl|libsrt|ffnvcodec|libxcb|libxcb[_-]shm|libxcb[_-]shape|libxcb[_-]xfixes)$' || true)
+          unexpected=$(printf '%s\n' "$externals" | grep -vE '^(iconv|zlib|bzlib|libdav1d|libvpx|openssl|libsrt|ffnvcodec|libxcb|libxcb[_-]shm|libxcb[_-]shape|libxcb[_-]xfixes)$' || true)
           if [ -n "$unexpected" ]; then
               echo "::error::configure linked external libraries beyond the expected set, so this kit would only load on a machine that has them:"
               printf '%s\n' "$unexpected"
               exit 1
           fi
+          printf '%s\n' "$externals" | grep -qx libvpx || {
+              echo "::error::libvpx is not among the linked external libraries, so a WebM's alpha will not decode"
+              exit 1
+          }
           printf '%s\n' "$externals" | grep -qx libdav1d || {
               echo "::error::libdav1d is not among the linked external libraries"
               exit 1
@@ -658,6 +699,8 @@ jobs:
               if (!find) { fprintf(stderr, "dlsym avcodec_find_decoder_by_name failed\n"); return 2; }
               if (!find("libdav1d")) { fprintf(stderr, "libdav1d decoder not registered\n"); return 4; }
               printf("libdav1d registered\n");
+              if (!find("libvpx-vp9")) { fprintf(stderr, "libvpx-vp9 decoder not registered\n"); return 9; }
+              printf("libvpx-vp9 registered\n");
               int (*type_from_name)(const char *) = dlsym(RTLD_DEFAULT, "av_hwdevice_find_type_by_name");
               if (!type_from_name) { fprintf(stderr, "dlsym av_hwdevice_find_type_by_name failed\n"); return 2; }
               if (type_from_name("vaapi") == 0) { fprintf(stderr, "vaapi is not a known hwdevice type\n"); return 5; }
@@ -715,6 +758,7 @@ jobs:
           rm -rf "$name/lib/pkgconfig"
           cp src/COPYING.LGPLv2.1 "$name/"
           cp dav1d-src/COPYING "$name/COPYING.dav1d"
+          cp libvpx-src/LICENSE "$name/COPYING.libvpx"
           cp openssl-src/LICENSE.txt "$name/COPYING.openssl"
           cp srt-src/LICENSE "$name/COPYING.srt"
           tar -cJf "$name.tar.xz" "$name"
